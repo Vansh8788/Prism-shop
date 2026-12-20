@@ -86,25 +86,74 @@ r.post('/wishlist/:id', auth, wrap(async (req, res) => {  // toggle
 }));
 
 /* ---------- RAZORPAY ---------- */
-// Step 1: price comes from the DATABASE (never from the browser), then a Razorpay order is created.
-r.post('/payment/create-order', auth, wrap(async (req, res) => {
-  const items = await cartOf(req.user._id); if (!items.length) throw bad('Your cart is empty');
-  const lines = items.map(i => ({ product: i.product._id, seller: i.product.seller, name: i.product.name, image: i.product.image, price: i.product.price, qty: i.qty }));
-  const total = lines.reduce((a, l) => a + l.price * l.qty, 0);
-  const o = await rzp().orders.create({ amount: Math.round(total * 100), currency: 'INR', receipt: 'rcpt_' + Date.now() });
-  await Order.create({ user: req.user._id, items: lines, total, razorpayOrderId: o.id, status: 'pending' });
-  res.json({ orderId: o.id, amount: o.amount, key: process.env.RAZORPAY_KEY_ID });
-}));
-// Step 2: verify HMAC-SHA256(order_id|payment_id) with our secret. A faked "success" can't produce this signature.
-r.post('/payment/verify', auth, wrap(async (req, res) => {
-  const { razorpay_order_id: oid, razorpay_payment_id: pid, razorpay_signature: sig } = req.body;
-  const expected = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(oid + '|' + pid).digest('hex');
-  const ok = sig && sig.length === expected.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
-  if (!ok) throw bad('Payment signature mismatch', 400);
-  const o = await Order.findOneAndUpdate({ razorpayOrderId: oid, user: req.user._id, status: 'pending' }, { status: 'paid', paymentId: pid }, { new: true });
-  if (!o) throw bad('Order not found or already processed', 404);
-  await Cart.deleteOne({ user: req.user._id }); res.json(o);
-}));
+const express = require("express");
+const crypto = require("crypto");
+
+const router = express.Router();
+
+// Mock payments are only for local development
+router.use((req, res, next) => {
+  if (
+    process.env.NODE_ENV === "production" ||
+    process.env.PAYMENT_MODE !== "mock"
+  ) {
+    return res.sendStatus(404);
+  }
+
+  next();
+});
+
+// Create a mock order
+router.post("/create-order", (req, res) => {
+  const { amount } = req.body;
+
+  if (
+    typeof amount !== "number" ||
+    !Number.isFinite(amount) ||
+    amount <= 0
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid amount"
+    });
+  }
+
+  const orderId = `mock_order_${crypto.randomUUID()}`;
+
+  return res.json({
+    success: true,
+    mock: true,
+    order: {
+      id: orderId,
+      amount,
+      currency: "INR"
+    }
+  });
+});
+
+// Simulate payment
+router.post("/verify-payment", (req, res) => {
+  const { simulateSuccess } = req.body;
+
+  if (typeof simulateSuccess !== "boolean") {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid simulation option"
+    });
+  }
+
+  return res.json({
+    success: simulateSuccess,
+    mock: true,
+    paymentStatus: simulateSuccess
+      ? "mock_success"
+      : "mock_failed",
+    message: simulateSuccess
+      ? "Demo payment successful"
+      : "Demo payment failed"
+  });
+});
+
 
 /* ---------- ORDERS (same endpoint, role-aware result) ---------- */
 r.get('/orders', auth, wrap(async (req, res) => {
